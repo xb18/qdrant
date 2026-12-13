@@ -17,28 +17,27 @@ mod tests;
 
 /// Segment ids and file versions of a shard, plus the generations they belong to.
 ///
-/// Serialized as `{"generations": [...], "segments": {...}}`, without `generations` when they're
-/// not known. It's also the request body of `POST .../snapshot/partial/create`. The format before
+/// Serialized as `{"generations": [...], "segments": {...}}`, without `generations` when the list
+/// is empty. It's also the request body of `POST .../snapshot/partial/create`. The format before
 /// generations, a bare map of segments, isn't accepted: readers and writers of partial snapshots
 /// are expected to run a version with generations.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SnapshotManifest {
     /// Visible generations of the shard the manifest was taken from, judged against
     /// [`Self::max_version`].
     ///
-    /// `None` for manifests of Edge shards, and manifests loaded from a snapshot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    generations: Option<ShardGenerations>,
+    /// Empty for manifests of Edge shards, and manifests loaded from a snapshot.
+    #[serde(default, skip_serializing_if = "ShardGenerations::is_empty")]
+    generations: ShardGenerations,
     segments: HashMap<String, SegmentManifest>,
 }
 
 impl SnapshotManifest {
-    pub fn generations(&self) -> Option<&ShardGenerations> {
-        self.generations.as_ref()
+    pub fn generations(&self) -> &ShardGenerations {
+        &self.generations
     }
 
-    pub fn set_generations(&mut self, generations: Option<ShardGenerations>) {
+    pub fn set_generations(&mut self, generations: ShardGenerations) {
         self.generations = generations;
     }
 
