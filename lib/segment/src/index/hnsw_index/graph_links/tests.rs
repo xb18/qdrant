@@ -11,7 +11,7 @@ use common::types::PointOffsetType;
 use common::universal_io::IoUringFs;
 use common::universal_io::{
     CachedFs, CachedReadFs, DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile,
-    MmapFs, UniversalRead, UniversalReadFs,
+    MmapFs, Populate, UniversalRead, UniversalReadFs,
 };
 use fs_err as fs;
 use rand::RngExt;
@@ -200,6 +200,8 @@ fn test_links_file_links<F: UniversalReadFs>(
         Some((1, 64)), Some((64, 1)), Some((64, 64)))
     ]
     aligns: Option<(usize, usize)>,
+    #[values(UpperReindexSource::LinksFile, UpperReindexSource::Sidecar)]
+    upper_reindex_source: UpperReindexSource,
 ) {
     let format = match aligns {
         None => GraphLinksFormat::Compressed,
@@ -229,7 +231,26 @@ fn test_links_file_links<F: UniversalReadFs>(
             Default::default(),
         )
         .unwrap();
-    let view = GraphLinksFile::<F::File>::open(file, format).unwrap();
+    let upper_reindex_file = match upper_reindex_source {
+        UpperReindexSource::LinksFile => None,
+        UpperReindexSource::Sidecar => {
+            let links =
+                GraphLinks::load_universal(&MmapFs, &links_file, format, GraphLinksResidency::Cold)
+                    .unwrap();
+            save_upper_reindex(path.path(), &links).unwrap();
+            let options = GraphLinksFile::<F::File>::upper_reindex_open_options(Populate::Blocking);
+            Some(
+                fs.open(upper_reindex_path(path.path()), options, Default::default())
+                    .unwrap(),
+            )
+        }
+    };
+    let view = GraphLinksFile::<F::File>::open(file, format, upper_reindex_file).unwrap();
+    assert_eq!(view.upper_reindex_source(), upper_reindex_source);
+    for (point_id, levels) in (0..).zip(&links) {
+        assert_eq!(view.point_level(point_id).unwrap(), levels.len() - 1);
+    }
+    assert!(view.point_level(links.len() as PointOffsetType).is_err());
     let arena = stumpalo::Arena::new();
     let max_levels = links.iter().map(|levels| levels.len()).max().unwrap_or(0);
     for level in 0..max_levels {

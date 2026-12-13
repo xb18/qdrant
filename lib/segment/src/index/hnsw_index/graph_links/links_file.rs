@@ -17,6 +17,9 @@ use crate::index::hnsw_index::HnswM;
 use crate::index::hnsw_index::graph_links::header::{
     HEADER_MAX_SIZE, Header, HeaderCompressed, HeaderCompressedWithVectors,
 };
+use crate::index::hnsw_index::graph_links::upper_reindex::{
+    UpperReindex, UpperReindexSource, upper_count,
+};
 use crate::index::hnsw_index::graph_links::view_utils::{
     bits_per_unsorted, find_level, last_offset_idx, link_vector_size, parse_links_with_vectors,
 };
@@ -38,11 +41,13 @@ pub struct GraphLinksFile<S: UniversalRead> {
     /// Decoder for [`Self::offsets_data`].
     offsets_reader: bitpacking_ordered::Reader,
     offsets_data: Vec<u8>,
-    /// Preloaded reindex table: [`PointOffsetType`] per point.
+    /// Preloaded reindex entries of the points on levels > 0.
     ///
-    /// Kept in RAM (4 bytes per point) so that reading links on levels > 0
-    /// doesn't need an extra round trip to look up the reindexed position.
-    reindex_data: Vec<PointOffsetType>,
+    /// Kept in RAM so that reading links on levels > 0 doesn't need an extra
+    /// round trip to look up the reindexed position. Level 0 doesn't need
+    /// them: it is indexed by point id directly.
+    upper_reindex: UpperReindex,
+    upper_reindex_source: UpperReindexSource,
     hnsw_m: HnswM,
     bits_per_unsorted: u8,
     compression: CompressionInfo,
@@ -83,6 +88,17 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         }
     }
 
+    /// Options to open the [`super::UPPER_REINDEX_FILE`] sidecar with: it is
+    /// read whole by [`Self::open`].
+    pub fn upper_reindex_open_options(populate: Populate) -> OpenOptions {
+        OpenOptions {
+            writeable: false,
+            need_sequential: true,
+            populate,
+            advice: AdviceSetting::Global,
+        }
+    }
+
     /// Header + level_offsets, rounded up.
     fn eager_read_size() -> u64 {
         // Upper bound of the number of levels in a HNSW graph.
@@ -98,7 +114,16 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         (HEADER_MAX_SIZE + max_levels_guess * size_of::<u64>()) as u64
     }
 
-    pub fn open(file: S, format: GraphLinksFormat) -> OperationResult<Self> {
+    /// Open the links `file`.
+    ///
+    /// `upper_reindex_file` is the [`super::UPPER_REINDEX_FILE`] sidecar, if
+    /// the graph has one. Without it, the reindex entries are read from the
+    /// full table in `file`.
+    pub fn open(
+        file: S,
+        format: GraphLinksFormat,
+        upper_reindex_file: Option<S>,
+    ) -> OperationResult<Self> {
         let header_len = (HEADER_MAX_SIZE as u64).min(file.len::<u8>()?);
         let bytes = file.read_bytes(0..header_len, Random, align_of::<Header>())?;
         let header = Header::parse(&bytes, format)?;
@@ -157,9 +182,50 @@ impl<S: UniversalRead> GraphLinksFile<S> {
         level_offsets.extend_from_slice(&file.read::<_, u64>(range, Random)?);
         level_offsets.push(last_offset_idx(offsets_parameters.length.get())?);
 
-        // Preload offsets and the reindex table once, concurrently.
-        let reindex_range =
-            reindex_offset..reindex_offset + point_count * size_of::<PointOffsetType>() as u64;
+        let upper_count = upper_count(&level_offsets);
+        let (offsets_data, upper_reindex, upper_reindex_source) = match upper_reindex_file {
+            Some(upper_reindex_file) => {
+                let offsets_data = file.read_bytes(offsets, Sequential, 1)?.to_vec();
+                let bytes = upper_reindex_file.read_whole::<u8>()?;
+                let upper_reindex = UpperReindex::from_sidecar(&bytes, point_count, upper_count)?;
+                (offsets_data, upper_reindex, UpperReindexSource::Sidecar)
+            }
+            None => {
+                let reindex_range = reindex_offset
+                    ..reindex_offset + point_count * size_of::<PointOffsetType>() as u64;
+                let (offsets_data, upper_reindex) =
+                    Self::read_offsets_and_reindex(&file, offsets, reindex_range, upper_count)?;
+                (offsets_data, upper_reindex, UpperReindexSource::LinksFile)
+            }
+        };
+
+        Ok(Self {
+            file,
+            point_count,
+            level_offsets,
+            reindex_offset,
+            neighbors_offset,
+            offsets_offset,
+            offsets_reader: offsets_parameters.validate()?,
+            offsets_data,
+            upper_reindex,
+            upper_reindex_source,
+            hnsw_m,
+            bits_per_unsorted: bits_per_unsorted(point_count)?,
+            compression,
+        })
+    }
+
+    /// Read the offsets and the full reindex table concurrently, keeping only
+    /// the reindex entries of the points on levels > 0.
+    fn read_offsets_and_reindex(
+        file: &S,
+        offsets: std::ops::Range<u64>,
+        reindex_range: std::ops::Range<u64>,
+        upper_count: u64,
+    ) -> OperationResult<(Vec<u8>, UpperReindex)> {
+        let point_count =
+            (reindex_range.end - reindex_range.start) / size_of::<PointOffsetType>() as u64;
         let mut offsets_data = Vec::new();
         let mut reindex_data = Vec::new();
         let items = [
@@ -187,21 +253,13 @@ impl<S: UniversalRead> GraphLinksFile<S> {
                 reindex_data.len(),
             )));
         }
+        let upper_reindex = UpperReindex::from_full_table(&reindex_data, upper_count)?;
+        Ok((offsets_data, upper_reindex))
+    }
 
-        Ok(Self {
-            file,
-            point_count,
-            level_offsets,
-            reindex_offset,
-            neighbors_offset,
-            offsets_offset,
-            offsets_reader: offsets_parameters.validate()?,
-            offsets_data,
-            reindex_data,
-            hnsw_m,
-            bits_per_unsorted: bits_per_unsorted(point_count)?,
-            compression,
-        })
+    /// Where the reindex entries were loaded from.
+    pub fn upper_reindex_source(&self) -> UpperReindexSource {
+        self.upper_reindex_source
     }
 
     pub fn uio_trace_sections(&self) -> Vec<(&'static str, u64)> {
@@ -234,8 +292,13 @@ impl<S: UniversalRead> GraphLinksFile<S> {
 
     /// See [`super::view::GraphLinksView::point_level`].
     pub fn point_level(&self, point_id: PointOffsetType) -> OperationResult<usize> {
-        let reindexed = self.reindexed(point_id)?;
-        Ok(find_level(u64::from(reindexed), &self.level_offsets))
+        if u64::from(point_id) >= self.point_count {
+            return Err(OperationError::service_error("Point id out of bounds"));
+        }
+        Ok(match self.upper_reindex.get(point_id) {
+            Some(reindexed) => find_level(u64::from(reindexed), &self.level_offsets),
+            None => 0,
+        })
     }
 
     /// See [`super::GraphLinks::base_vector_layout`].
@@ -377,7 +440,10 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             let level_offset = self.level_offsets[level] as usize;
             let indices = arena.alloc_slice_fill_default(point_ids.len());
             for (&id, out) in std::iter::zip(point_ids, &mut *indices) {
-                *out = level_offset + self.reindexed(id)? as usize;
+                let reindexed = self.upper_reindex.get(id).ok_or_else(|| {
+                    OperationError::service_error(format!("Point {id} is not on level {level}"))
+                })?;
+                *out = level_offset + reindexed as usize;
             }
             indices
         };
@@ -408,18 +474,17 @@ impl<S: UniversalRead> GraphLinksFile<S> {
             .slice_reader(&self.offsets_data)
             .unwrap()
     }
-
-    /// Position of the given point in the reindex table.
-    fn reindexed(&self, point_id: PointOffsetType) -> OperationResult<PointOffsetType> {
-        self.reindex_data
-            .get(point_id as usize)
-            .copied()
-            .ok_or_else(|| OperationError::service_error("Point id out of reindex bounds"))
-    }
 }
 
 impl<S: UniversalReadAsync> GraphLinksFile<S> {
-    pub async fn preload_offsets(file: S, format: GraphLinksFormat) -> UioResult<S> {
+    /// Prefetch the parts of the links `file` that [`Self::open`] reads:
+    /// the offsets, plus the full reindex table unless the reindex entries
+    /// come from the [`super::UPPER_REINDEX_FILE`] sidecar.
+    pub async fn preload_offsets(
+        file: S,
+        format: GraphLinksFormat,
+        upper_reindex_source: UpperReindexSource,
+    ) -> UioResult<S> {
         let prefetch = async {
             let header_len = (HEADER_MAX_SIZE as u64).min(file.len::<u8>()?);
             let bytes = file
@@ -427,13 +492,17 @@ impl<S: UniversalReadAsync> GraphLinksFile<S> {
                 .await?;
             let header = Header::parse(&bytes, format)?;
             let offsets = header.offsets_range()?;
-            // Both the offsets and the reindex table are preloaded by `open`.
-            let (offsets_res, reindex_res) = futures::join!(
-                file.populate_range_async(offsets),
-                file.populate_range_async(0..header.reindex_end()),
-            );
-            offsets_res?;
-            reindex_res?;
+            match upper_reindex_source {
+                UpperReindexSource::Sidecar => file.populate_range_async(offsets).await?,
+                UpperReindexSource::LinksFile => {
+                    let (offsets_res, reindex_res) = futures::join!(
+                        file.populate_range_async(offsets),
+                        file.populate_range_async(0..header.reindex_end()),
+                    );
+                    offsets_res?;
+                    reindex_res?;
+                }
+            }
             OperationResult::Ok(())
         };
         if let Err(err) = prefetch.await {
