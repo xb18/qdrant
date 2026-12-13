@@ -94,8 +94,6 @@ impl Header {
         })
     }
 
-    /// Which part of the file contains the offsets.
-    /// Used for prefetching.
     /// End of the reindex table (header + level offsets + reindex).
     pub(super) fn reindex_end(&self) -> u64 {
         let (header_size, levels_count, point_count) = match self {
@@ -116,6 +114,8 @@ impl Header {
             + point_count * size_of::<PointOffsetType>() as u64
     }
 
+    /// Which part of the file contains the offsets.
+    /// Used for prefetching.
     pub(super) fn offsets_range(&self) -> OperationResult<Range<u64>> {
         let reindex_end = |size: usize, levels_count: u64, point_count: u64| {
             (size as u128)
