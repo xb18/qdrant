@@ -5,7 +5,7 @@ use std::str::FromStr as _;
 use api::grpc::qdrant as grpc;
 use uuid::Uuid;
 
-use super::{Generation, GenerationId, ShardGenerations, ShardGenerationsInfo};
+use super::{Generation, ShardGenerations, ShardGenerationsInfo};
 
 impl From<ShardGenerationsInfo> for grpc::ShardGenerationsInfo {
     fn from(info: ShardGenerationsInfo) -> Self {
@@ -19,7 +19,7 @@ impl From<ShardGenerationsInfo> for grpc::ShardGenerationsInfo {
             generations: Vec::from(generations)
                 .into_iter()
                 .map(|Generation { id, start }| grpc::ShardGeneration {
-                    id: id.as_uuid().to_string(),
+                    id: id.to_string(),
                     start,
                 })
                 .collect(),
@@ -43,10 +43,7 @@ impl TryFrom<grpc::ShardGenerationsInfo> for ShardGenerationsInfo {
                 let id = Uuid::from_str(&id).map_err(|err| {
                     tonic::Status::invalid_argument(format!("invalid generation id {id:?}: {err}"))
                 })?;
-                Ok(Generation {
-                    id: GenerationId::from(id),
-                    start,
-                })
+                Ok(Generation { id, start })
             })
             .collect::<Result<Vec<_>, tonic::Status>>()?;
 

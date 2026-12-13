@@ -40,27 +40,10 @@ pub use info::ShardGenerationsInfo;
 /// full copy.
 pub const MAX_GENERATIONS: usize = 16;
 
-/// Identifies one generation: the updates applied by one replica after one recovery.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct GenerationId(Uuid);
-
-impl GenerationId {
-    pub fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl From<Uuid> for GenerationId {
-    fn from(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Generation {
     /// Random id of the generation
-    pub id: GenerationId,
+    pub id: Uuid,
     /// Version the generation starts at. It covers the versions above it.
     pub start: SeqNumberType,
 }

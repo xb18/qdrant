@@ -5,7 +5,7 @@ use super::*;
 
 fn generation(id: u128, start: SeqNumberType) -> Generation {
     Generation {
-        id: GenerationId(Uuid::from_u128(id)),
+        id: Uuid::from_u128(id),
         start,
     }
 }
